@@ -1,0 +1,1333 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# msfpro-update - download Metasploit Framework modules for Metasploit Pro
+#
+# Modeled after msfupdate/mspupdate. Unlike msfupdate (which updates the
+# complete Metasploit Pro installation through Rapid7's licensed update
+# service), this tool pulls the module tree directly from the public
+# Metasploit Framework repository on GitHub and installs it into the
+# Metasploit Framework gem bundled with Metasploit Pro.
+#
+# Only the Ruby standard library is used.
+
+require 'fileutils'
+require 'json'
+require 'net/http'
+require 'open3'
+require 'openssl'
+require 'optparse'
+require 'rubygems/package'
+require 'time'
+require 'timeout'
+require 'tmpdir'
+require 'uri'
+require 'zlib'
+
+msfbase = __FILE__
+while File.symlink?(msfbase)
+  msfbase = File.expand_path(File.readlink(msfbase), File.dirname(msfbase))
+end
+
+class MsfproUpdate
+  VERSION = '1.0.0'
+
+  DEFAULT_REPO = 'rapid7/metasploit-framework'
+  DEFAULT_REF  = 'master'
+  DEFAULT_PRO_DIR = '/opt/metasploit'
+
+  # Module directories under modules/ in the Framework repository.
+  MODULE_TYPES = %w[
+    exploits
+    auxiliary
+    post
+    payloads
+    encoders
+    nops
+    evasion
+  ].freeze
+
+  # Additional Framework content directories at the repository root.
+  EXTRA_TYPES = %w[data scripts plugins].freeze
+
+  ALL_TYPES = (MODULE_TYPES + EXTRA_TYPES).freeze
+
+  TYPE_ALIASES = {
+    'exploit'   => 'exploits',
+    'exploits'  => 'exploits',
+    'aux'       => 'auxiliary',
+    'auxiliary' => 'auxiliary',
+    'post'      => 'post',
+    'payload'   => 'payloads',
+    'payloads'  => 'payloads',
+    'encoder'   => 'encoders',
+    'encoders'  => 'encoders',
+    'nop'       => 'nops',
+    'nops'      => 'nops',
+    'evasion'   => 'evasion',
+    'evasions'  => 'evasion',
+    'data'      => 'data',
+    'script'    => 'scripts',
+    'scripts'   => 'scripts',
+    'plugin'    => 'plugins',
+    'plugins'   => 'plugins',
+    'all'       => 'all'
+  }.freeze
+
+  TYPE_DESCRIPTIONS = {
+    'exploits'  => 'Exploit modules (modules/exploits)',
+    'auxiliary' => 'Auxiliary, scanner and admin modules (modules/auxiliary)',
+    'post'      => 'Post-exploitation modules (modules/post)',
+    'payloads'  => 'Payload modules (modules/payloads)',
+    'encoders'  => 'Payload encoder modules (modules/encoders)',
+    'nops'      => 'NOP generator modules (modules/nops)',
+    'evasion'   => 'Evasion modules (modules/evasion)',
+    'data'      => 'Framework data files (data/)',
+    'scripts'   => 'Framework scripts (scripts/)',
+    'plugins'   => 'Framework plugins (plugins/)'
+  }.freeze
+
+  class Error < StandardError
+    attr_reader :exit_code
+
+    def initialize(message, exit_code = 1)
+      super(message)
+      @exit_code = exit_code
+    end
+  end
+
+  attr_reader :stdin, :stdout, :stderr
+  attr_reader :modules_dir, :framework_root, :selected_types
+
+  def initialize(script_dir = Dir.pwd, stdin = $stdin, stdout = $stdout, stderr = $stderr)
+    @script_dir = script_dir
+    @stdin = stdin
+    @stdout = stdout
+    @stderr = stderr
+
+    @repo = DEFAULT_REPO
+    @ref = DEFAULT_REF
+    @ref_explicit = false
+    @types_arg = nil
+    @all = false
+    @with_extras = []
+    @pro_dir = nil
+    @dest = nil
+    @offline_file = nil
+    @dry_run = false
+    @check = false
+    @clean = false
+    @force = false
+    @quiet = false
+    @verbose = false
+    @list = false
+    @timeout = 120
+    @github_token = nil
+    @actually_wait = false
+
+    @script_name = 'msfpro-update'
+  end
+
+  def usage(io = stdout)
+    io.puts <<~HELP
+      usage: #{@script_name} [options...] [wait|nowait]
+
+      Downloads Metasploit Framework modules (exploits, auxiliary, post, payloads,
+      encoders, nops, evasion) and optionally data, scripts and plugins from
+      GitHub, and installs them into the Metasploit Pro installation.
+
+      Options:
+          -h, --help                   show help
+              --list                   list content types and exit
+              --types TYPES            comma-separated content types (default: all module types)
+                                       aliases: exploit, aux, payload, encoder, nop, evasion
+              --all                    update all module types plus data, scripts and plugins
+              --with-data              also update data/
+              --with-scripts           also update scripts/
+              --with-plugins           also update plugins/
+              --branch BRANCH          Framework branch, tag or commit (default: master)
+              --tag TAG                Framework tag/ref (alias for --ref)
+              --ref REF                Framework branch, tag or commit (alias for --branch)
+              --repo REPO              GitHub repository as owner/name or URL
+                                       (default: #{DEFAULT_REPO})
+              --offline-file FILE      use a local Framework .tar.gz archive instead of downloading
+              --pro-dir DIR            Metasploit Pro install directory (default: #{DEFAULT_PRO_DIR})
+              --dest DIR               destination modules directory (overrides auto-detection;
+                                       data/, scripts/ and plugins/ go in its parent directory)
+              --check                  report whether installed modules match the remote ref
+              --dry-run                download and inspect, but do not change any files
+              --clean                  remove files installed by a previous run that no longer
+                                       exist upstream (only within the selected content types)
+              --force                  update even if the recorded ref/commit looks current
+              --quiet                  suppress non-error output
+              --verbose                print per-file actions and diagnostics
+              --timeout SECONDS        network timeout in seconds (default: #{@timeout})
+              --github-token TOKEN     GitHub API token (or GITHUB_TOKEN environment variable)
+          -V, --version                show version
+
+      Environment:
+          MSF_PRO_DIR, GITHUB_TOKEN, HTTP_PROXY, HTTPS_PROXY, NO_PROXY
+
+      Examples:
+          sudo #{@script_name}
+          sudo #{@script_name} --types exploits,aux,post
+          sudo #{@script_name} --ref 6.5
+          sudo #{@script_name} --all
+          #{@script_name} --check
+          sudo #{@script_name} --offline-file ~/metasploit-framework-master.tar.gz
+
+      Exit status:
+          0  success, or already up to date with --check
+          1  update available with --check
+          2  invalid arguments
+          10-19  update/destination/download errors
+    HELP
+  end
+
+  def parse_args(args)
+    parser = OptionParser.new do |opts|
+      opts.banner = "usage: #{@script_name} [options...] [wait|nowait]"
+
+      opts.on('-h', '--help', 'show help') do
+        usage
+        maybe_wait_and_exit(0)
+      end
+
+      opts.on('-V', '--version', 'show version') do
+        stdout.puts "#{@script_name} #{VERSION}"
+        maybe_wait_and_exit(0)
+      end
+
+      opts.on('--list', 'list content types and exit') do
+        @list = true
+      end
+
+      opts.on('--types TYPES', String, 'comma-separated content types') do |value|
+        @types_arg = value
+      end
+
+      opts.on('--all', 'update all module types plus data, scripts and plugins') do
+        @all = true
+      end
+
+      opts.on('--with-data', 'also update data/') { @with_extras << 'data' }
+      opts.on('--with-scripts', 'also update scripts/') { @with_extras << 'scripts' }
+      opts.on('--with-plugins', 'also update plugins/') { @with_extras << 'plugins' }
+
+      ref_setter = lambda do |value|
+        @ref = value
+        @ref_explicit = true
+      end
+      opts.on('--branch BRANCH', String, 'Framework branch, tag or commit') { |v| ref_setter.call(v) }
+      opts.on('--git-branch BRANCH', String, 'alias for --branch') { |v| ref_setter.call(v) }
+      opts.on('--tag TAG', String, 'Framework tag/ref') { |v| ref_setter.call(v) }
+      opts.on('--ref REF', String, 'Framework branch, tag or commit') { |v| ref_setter.call(v) }
+
+      opts.on('--repo REPO', String, 'GitHub repository as owner/name or URL') { |v| @repo = v }
+
+      opts.on('--offline-file FILE', String, 'use a local Framework .tar.gz archive') do |value|
+        @offline_file = File.expand_path(value)
+      end
+
+      opts.on('--pro-dir DIR', String, 'Metasploit Pro install directory') do |value|
+        @pro_dir = File.expand_path(value)
+      end
+
+      opts.on('--dest DIR', String, 'destination modules directory') do |value|
+        @dest = File.expand_path(value)
+      end
+
+      opts.on('--check', 'check for updates without modifying files') { @check = true }
+      opts.on('--dry-run', 'do not change any files') { @dry_run = true }
+      opts.on('--clean', 'remove stale files installed by a previous run') { @clean = true }
+      opts.on('--force', 'force update even when recorded ref/commit looks current') { @force = true }
+      opts.on('--quiet', 'suppress non-error output') { @quiet = true }
+      opts.on('--verbose', 'print per-file actions and diagnostics') { @verbose = true }
+
+      opts.on('--timeout SECONDS', Numeric, 'network timeout in seconds') do |value|
+        @timeout = value.to_i
+        raise OptionParser::InvalidArgument, 'timeout must be greater than zero' if @timeout <= 0
+      end
+
+      opts.on('--github-token TOKEN', String, 'GitHub API token') { |value| @github_token = value }
+    end
+
+    begin
+      parser.parse!(args)
+
+      if args[0] == 'wait' || args[0] == 'nowait'
+        @actually_wait = (args.shift == 'wait')
+      end
+
+      unless args.empty?
+        raise OptionParser::InvalidArgument, "unexpected argument(s): #{args.join(' ')}"
+      end
+    rescue OptionParser::ParseError => e
+      stderr.puts "#{@script_name}: #{e.message}"
+      stderr.puts "#{@script_name}: try '#{@script_name} --help' for more information"
+      maybe_wait_and_exit(0x20)
+    end
+  end
+
+  def run!
+    log_banner
+
+    if @list
+      print_content_types
+      return 0
+    end
+
+    @selected_types = compute_selected_types
+    resolve_destination!
+
+    return run_check if @check
+
+    ensure_writable!
+
+    unless @quiet
+      log "[*] Pro directory:   #{@pro_dir}" if @pro_dir
+      log "[*] Framework root:  #{@framework_root}"
+      log "[*] Modules dir:     #{@modules_dir}"
+      log "[*] Content types:   #{@selected_types.join(', ')}"
+      log ''
+    end
+
+    compatibility_note
+    resolve_source!
+
+    unless @force || @clean
+      meta = read_metadata
+      if already_up_to_date?(meta)
+        log "[+] Already up to date (#{@ref} #{short_sha(@resolved_commit)})."
+        log '[*] Use --force to re-download and verify all files.' unless @quiet
+        return 0
+      end
+    end
+
+    Dir.mktmpdir('msfpro-update-') do |tmpdir|
+      archive_path = @offline_path
+      if archive_path
+        log "[*] Using offline update file: #{archive_path}"
+      else
+        archive_path = File.join(tmpdir, 'framework.tar.gz')
+        download_archive(archive_path)
+      end
+
+      validate_gzip!(archive_path)
+
+      staging = File.join(tmpdir, 'stage')
+      Dir.mkdir(staging)
+
+      stats = extract_archive(archive_path, staging)
+      result = apply_staging(staging, stats)
+
+      write_metadata(stats, result) unless @dry_run
+      print_summary(stats, result)
+    end
+
+    0
+  end
+
+  def maybe_wait_and_exit(exit_code = 0)
+    if @actually_wait
+      stdout.puts ''
+      stdout.puts '[*] Please hit enter to exit'
+      stdout.puts ''
+      stdin.readline
+      exit exit_code
+    else
+      exit exit_code
+    end
+  end
+
+  private
+
+  def log(message)
+    stderr.puts message unless @quiet
+  end
+
+  def log_verbose(message)
+    stderr.puts message if @verbose && !@quiet
+  end
+
+  def log_banner
+    return if @quiet
+
+    stderr.puts '[*]'
+    stderr.puts "[*] Metasploit Pro Framework module updater (#{@script_name} #{VERSION})"
+    stderr.puts '[*]'
+    stderr.puts ''
+  end
+
+  def print_content_types
+    stdout.puts 'Available content types:'
+    ALL_TYPES.each do |type|
+      default = MODULE_TYPES.include?(type) ? ' (default)' : ''
+      stdout.puts format('  %-10s %s%s', type, TYPE_DESCRIPTIONS[type], default)
+    end
+    stdout.puts ''
+    stdout.puts 'Aliases: exploit -> exploits, aux -> auxiliary, payload -> payloads,'
+    stdout.puts '         encoder -> encoders, nop -> nops, evasion -> evasion, all -> --all'
+    stdout.puts ''
+    stdout.puts 'Module types are installed into <modules_dir>/<type>.'
+    stdout.puts 'Extra types (data, scripts, plugins) are installed into <framework_root>/<type>.'
+  end
+
+  def compute_selected_types
+    requested = []
+
+    requested.concat(ALL_TYPES) if @all
+
+    if @types_arg
+      @types_arg.split(',').map(&:strip).reject(&:empty?).each do |raw|
+        key = raw.downcase
+        if key == 'all'
+          requested.concat(ALL_TYPES)
+        else
+          mapped = TYPE_ALIASES[key]
+          if mapped.nil?
+            raise Error.new(
+              "unknown content type '#{raw}' (valid types: #{ALL_TYPES.join(', ')}; aliases: aux, exploit, payload, encoder, nop)",
+              2
+            )
+          end
+          requested << mapped
+        end
+      end
+    end
+
+    requested.concat(@with_extras)
+    requested.concat(MODULE_TYPES) if requested.empty?
+
+    # Deduplicate and keep a stable, predictable order.
+    ALL_TYPES & requested
+  end
+
+  def selected_module_types
+    (@selected_types || []) & MODULE_TYPES
+  end
+
+  def selected_extras
+    (@selected_types || []) & EXTRA_TYPES
+  end
+
+  def resolve_destination!
+    if @dest
+      @modules_dir = File.expand_path(@dest)
+      @framework_root = File.dirname(@modules_dir)
+      return
+    end
+
+    pro = find_pro_dir
+    gem_root = find_framework_gem(pro)
+
+    if gem_root.nil?
+      raise Error.new(
+        "Could not find a bundled Metasploit Framework gem under #{pro}.\n" \
+        'Expected something like: ' \
+        "#{pro}/apps/pro/vendor/bundle/ruby/<ruby-version>/gems/metasploit-framework-<version>/modules\n" \
+        'Use --pro-dir DIR or --dest DIR to point at the correct location.',
+        12
+      )
+    end
+
+    @pro_dir = pro
+    @framework_root = gem_root
+    @modules_dir = File.join(gem_root, 'modules')
+    @framework_version = version_from_gem_dir(gem_root)
+  end
+
+  def find_pro_dir
+    return @pro_dir if @pro_dir
+
+    env_dir = ENV['MSF_PRO_DIR']
+    return File.expand_path(env_dir) if env_dir && !env_dir.empty?
+
+    # If this script lives inside a Pro tree (e.g. <pro>/apps/pro/engine/msfpro-update),
+    # derive the Pro root from its real path.
+    if @script_dir =~ %r{\A(.+?)/apps/pro(?:/|\z)}
+      candidate = Regexp.last_match(1)
+      return candidate if File.directory?(File.join(candidate, 'apps', 'pro'))
+    end
+
+    return DEFAULT_PRO_DIR if File.directory?(File.join(DEFAULT_PRO_DIR, 'apps', 'pro'))
+
+    raise Error.new(
+      "Could not locate a Metasploit Pro installation in #{DEFAULT_PRO_DIR}.\n" \
+      'Use --pro-dir DIR to specify the installation directory or --dest DIR for the modules directory.',
+      12
+    )
+  end
+
+  def find_framework_gem(pro_dir)
+    ruby_glob = File.join(pro_dir, 'apps', 'pro', 'vendor', 'bundle', 'ruby', '*', 'gems')
+    candidates = Dir.glob(File.join(ruby_glob, 'metasploit-framework-*')).select do |path|
+      File.directory?(File.join(path, 'modules'))
+    end
+
+    # Older/alternative bundle layouts occasionally place path gems here.
+    if candidates.empty?
+      alt_glob = File.join(pro_dir, 'apps', 'pro', 'vendor', 'bundle', 'ruby', '*', 'bundler', 'gems')
+      candidates = Dir.glob(File.join(alt_glob, 'metasploit-framework-*')).select do |path|
+        File.directory?(File.join(path, 'modules'))
+      end
+    end
+
+    return nil if candidates.empty?
+
+    candidates.max_by { |path| version_sort_key(version_from_gem_dir(path)) }
+  end
+
+  def version_from_gem_dir(gem_dir)
+    base = File.basename(gem_dir)
+    match = base.match(/\Ametasploit-framework-(.+)\z/)
+    match ? match[1] : base
+  end
+
+  def version_sort_key(version)
+    version.to_s.scan(/\d+|[A-Za-z]+/).map do |token|
+      token.match?(/\A\d+\z/) ? [token.to_i, 0, ''] : [0, 1, token.downcase]
+    end
+  end
+
+  def ensure_writable!
+    return if @dry_run
+
+    checks = [@modules_dir]
+    selected_extras.each { |type| checks << File.join(@framework_root, type) }
+
+    checks.each do |path|
+      probe = path
+      probe = File.dirname(probe) until File.exist?(probe)
+      next if File.writable?(probe)
+
+      raise Error.new(
+        "User running #{@script_name} does not have write access to #{path}.\n" \
+        "Please run #{@script_name} as root (for example: sudo #{@script_name}).",
+        13
+      )
+    end
+
+    selected_module_types.each do |type|
+      dir = File.join(@modules_dir, type)
+      next unless File.exist?(dir)
+      next if File.directory?(dir) && File.writable?(dir)
+
+      raise Error.new(
+        "User running #{@script_name} does not have write access to #{dir}.\n" \
+        "Please run #{@script_name} as root (for example: sudo #{@script_name}).",
+        13
+      )
+    end
+
+    selected_extras.each do |type|
+      dir = File.join(@framework_root, type)
+      next unless File.exist?(dir)
+      next if File.directory?(dir) && File.writable?(dir)
+
+      raise Error.new(
+        "User running #{@script_name} does not have write access to #{dir}.\n" \
+        "Please run #{@script_name} as root (for example: sudo #{@script_name}).",
+        13
+      )
+    end
+  end
+
+  def compatibility_note
+    return unless @framework_version && !@offline_file
+    return unless @ref == 'master'
+
+    mm = @framework_version.split('.').first(2).join('.')
+    return unless mm.match?(/\A\d+\.\d+\z/)
+
+    log "[*] Note: Metasploit Pro bundles Framework #{@framework_version}; use --ref #{mm} for branch-compatible modules."
+  end
+
+  def resolve_source!
+    if @offline_file
+      @offline_path = File.expand_path(@offline_file)
+      unless File.file?(@offline_path)
+        raise Error.new("Offline update file not found: #{@offline_path}", 14)
+      end
+      unless File.readable?(@offline_path)
+        raise Error.new("Offline update file is not readable: #{@offline_path}", 14)
+      end
+
+      @repo_slug = 'offline'
+      @ref = File.basename(@offline_path) unless @ref_explicit
+      @source_label = @offline_path
+      @archive_url = nil
+      @resolved_commit = nil
+      return
+    end
+
+    @offline_path = nil
+    @owner, @repo_name = parse_repo(@repo)
+    @repo_slug = "#{@owner}/#{@repo_name}"
+    validate_ref!(@ref)
+    @archive_url = build_archive_url
+    @source_label = @archive_url
+
+    @resolved_commit = resolve_remote_commit
+    log_verbose "[*] Resolved #{@ref} to #{@resolved_commit}" if @resolved_commit
+  end
+
+  def parse_repo(repo)
+    value = repo.to_s.strip
+    value = value.sub(%r{\Ahttps?://github\.com/}i, '')
+    value = value.sub(/\Agit@github\.com:/i, '')
+    value = value.sub(/\.git\z/i, '')
+    value = value.sub(%r{/+\z}, '')
+
+    if value.include?('://') || value.start_with?('git@')
+      raise Error.new("Unsupported repository URL '#{repo}'. Use a GitHub owner/name or https://github.com/owner/name URL.", 2)
+    end
+
+    parts = value.split('/')
+    valid = parts.length == 2 && parts.all? { |part| part.match?(/\A[A-Za-z0-9_.-]+\z/) && part != '.' && part != '..' }
+    unless valid
+      raise Error.new("Invalid repository '#{repo}'. Expected owner/name (for example #{DEFAULT_REPO}).", 2)
+    end
+
+    parts
+  end
+
+  def validate_ref!(ref)
+    if ref.nil? || ref.empty? || ref.include?('..') || ref.start_with?('-') ||
+       ref.match?(/[\s\x00-\x1f\\~^:?*\[@\{]/)
+      raise Error.new("Invalid Framework ref '#{ref}'.", 2)
+    end
+  end
+
+  def build_archive_url
+    escaped_ref = @ref.split('/').map { |seg| URI::DEFAULT_PARSER.escape(seg) }.join('/')
+    "https://github.com/#{@owner}/#{@repo_name}/archive/#{escaped_ref}.tar.gz"
+  end
+
+  def resolve_remote_commit
+    return @ref.downcase if @ref.match?(/\A[0-9a-f]{40}\z/i)
+
+    sha = resolve_commit_with_git
+    return sha if sha
+
+    resolve_commit_with_api
+  rescue StandardError => e
+    log_verbose "[!] Could not resolve commit for #{@ref}: #{e.message}"
+    nil
+  end
+
+  def git_available?
+    return @git_available unless @git_available.nil?
+
+    @git_available = system('git', '--version', out: File::NULL, err: File::NULL) ? true : false
+  end
+
+  def resolve_commit_with_git
+    return nil unless git_available?
+
+    repo_url = "https://github.com/#{@owner}/#{@repo_name}.git"
+    patterns = if @ref.start_with?('refs/')
+                 [@ref, "#{@ref}^{}"]
+               else
+                 [@ref, "refs/heads/#{@ref}", "refs/tags/#{@ref}", "refs/tags/#{@ref}^{}"]
+               end
+
+    out = nil
+    status = nil
+    Timeout.timeout(15) do
+      out, _err, status = Open3.capture3('git', 'ls-remote', repo_url, *patterns.uniq)
+    end
+    return nil unless status&.success?
+
+    lines = out.to_s.lines.map(&:strip).reject(&:empty?)
+    return nil if lines.empty?
+
+    parsed = lines.map { |line| line.split(/\s+/, 2) }.reject { |sha, name| sha.nil? || name.nil? }
+    peeled = parsed.find { |_sha, name| name.end_with?('^{}') }
+    chosen = peeled ||
+             parsed.find { |_sha, name| name.start_with?('refs/heads/') } ||
+             parsed.find { |_sha, name| name.start_with?('refs/tags/') } ||
+             parsed.first
+    chosen && chosen[0]
+  rescue StandardError, Timeout::Error => e
+    log_verbose "[!] git ls-remote failed: #{e.message}"
+    nil
+  end
+
+  def resolve_commit_with_api
+    token = @github_token || ENV['GITHUB_TOKEN']
+    escaped_ref = @ref.split('/').map { |seg| URI.encode_www_form_component(seg) }.join('/')
+    url = URI("https://api.github.com/repos/#{@owner}/#{@repo_name}/commits/#{escaped_ref}")
+
+    http = Net::HTTP.new(url.host, url.port, :ENV)
+    http.use_ssl = true
+    http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+    http.open_timeout = [@timeout, 15].min
+    http.read_timeout = [@timeout, 15].min
+
+    req = Net::HTTP::Get.new(url.request_uri)
+    req['User-Agent'] = "#{@script_name}/#{VERSION}"
+    req['Accept'] = 'application/vnd.github+json'
+    req['Authorization'] = "Bearer #{token}" if token && !token.empty?
+
+    res = http.request(req)
+    return nil unless res.is_a?(Net::HTTPSuccess)
+
+    data = JSON.parse(res.body)
+    data['sha']
+  rescue StandardError => e
+    log_verbose "[!] GitHub API commit lookup failed: #{e.message}"
+    nil
+  end
+
+  def download_archive(path)
+    log "[*] Downloading Metasploit Framework archive: #{@archive_url}"
+
+    attempts = 0
+    begin
+      attempts += 1
+      bytes = stream_download(@archive_url, path)
+      raise Error.new('Downloaded archive is empty.', 15) if bytes.to_i <= 0
+
+      log "[+] Downloaded #{format_bytes(bytes)}"
+    rescue SystemCallError, SocketError, Timeout::Error, EOFError, IOError, OpenSSL::SSL::SSLError => e
+      if attempts >= 3 || e.message.match?(/certificate verify failed/i)
+        raise Error.new("Failed to download #{@archive_url}: #{e.class}: #{e.message}", 15)
+      end
+
+      log "[!] Download failed (#{e.class}: #{e.message}); retrying (#{attempts}/3)..."
+      sleep(attempts)
+      retry
+    end
+  end
+
+  def stream_download(url, path)
+    redirects = 0
+
+    loop do
+      uri = URI.parse(url)
+      unless %w[http https].include?(uri.scheme) && uri.host
+        raise Error.new("Unsupported download URL: #{url}", 15)
+      end
+
+      http = Net::HTTP.new(uri.host, uri.port, :ENV)
+      http.use_ssl = (uri.scheme == 'https')
+      http.verify_mode = OpenSSL::SSL::VERIFY_PEER if http.use_ssl?
+      http.open_timeout = @timeout
+      http.read_timeout = @timeout
+
+      req = Net::HTTP::Get.new(uri.request_uri)
+      req['User-Agent'] = "#{@script_name}/#{VERSION}"
+      req['Accept'] = 'application/gzip, application/octet-stream, */*'
+
+      redirect_to = nil
+      downloaded = nil
+
+      http.request(req) do |res|
+        case res
+        when Net::HTTPRedirection
+          location = res['location']
+          raise Error.new("Redirect response without Location header from #{url}", 15) if location.nil? || location.empty?
+
+          redirect_to = URI.join(url, location).to_s
+        when Net::HTTPSuccess
+          total = res['content-length'] ? res['content-length'].to_i : nil
+          bytes = 0
+          last_print = 0.0
+
+          File.open(path, 'wb') do |file|
+            res.read_body do |chunk|
+              file.write(chunk)
+              bytes += chunk.bytesize
+
+              next if @quiet || !stderr.tty?
+
+              now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              if now - last_print >= 0.2
+                print_progress(bytes, total)
+                last_print = now
+              end
+            end
+          end
+
+          print_progress(bytes, total, final: true) if !@quiet && stderr.tty?
+          downloaded = bytes
+        else
+          body = res.body.to_s[0, 300].gsub(/\s+/, ' ').strip
+          raise Error.new("Failed to download archive (HTTP #{res.code} #{res.message}): #{body}", 15)
+        end
+      end
+
+      return downloaded unless downloaded.nil?
+
+      redirects += 1
+      raise Error.new("Too many redirects while downloading #{@archive_url}", 15) if redirects > 5
+
+      url = redirect_to
+    end
+  end
+
+  def print_progress(downloaded, total, final: false)
+    percent = if total && total > 0
+                format(' %.0f%%', (downloaded * 100.0) / total)
+              else
+                ''
+              end
+    stderr.print "\r[*] Downloaded #{format_bytes(downloaded)}#{percent}"
+    stderr.puts if final
+  end
+
+  def format_bytes(bytes)
+    units = %w[B KiB MiB GiB]
+    value = bytes.to_f
+    unit = 0
+    while value >= 1024.0 && unit < units.length - 1
+      value /= 1024.0
+      unit += 1
+    end
+    unit.zero? ? "#{bytes.to_i} #{units[unit]}" : format('%.1f %s', value, units[unit])
+  end
+
+  def validate_gzip!(path)
+    magic = File.open(path, 'rb') { |f| f.read(2) }
+    return if magic == "\x1f\x8b".b
+
+    raise Error.new("Update file is not a gzip-compressed tar archive: #{path}", 15)
+  rescue SystemCallError => e
+    raise Error.new("Could not read update file #{path}: #{e.message}", 15)
+  end
+
+  def extract_archive(path, staging)
+    stats = {
+      by_type: Hash.new { |hash, key| hash[key] = { files: 0, bytes: 0, rb: 0 } },
+      total_files: 0,
+      total_bytes: 0,
+      symlinks: 0
+    }
+
+    module_types = selected_module_types
+    extras = selected_extras
+    top = nil
+
+    Zlib::GzipReader.open(path) do |gz|
+      Gem::Package::TarReader.new(gz) do |tar|
+        tar.each do |entry|
+          # Skip GNU/PAX metadata entries such as GitHub's pax_global_header.
+          next unless entry.file? || entry.directory? || entry.symlink?
+
+          name = entry.full_name.sub(%r{\A\./}, '')
+          next if name.empty?
+
+          if top.nil?
+            top = name.split('/', 2).first
+            if top.nil? || top.empty? || top == '.' || top == '..'
+              raise Error.new("Unexpected archive entry: #{name}", 16)
+            end
+            log_verbose "[*] Archive root: #{top}"
+          end
+
+          unless name == top || name.start_with?("#{top}/")
+            raise Error.new("Archive entry outside expected root '#{top}': #{name}", 16)
+          end
+
+          rel = name == top ? '' : name[(top.length + 1)..]
+          next if rel.empty?
+
+          parts = rel.split('/')
+          if parts.any? { |part| part.empty? || part == '.' || part == '..' || part.include?("\0") }
+            raise Error.new("Unsafe path in archive: #{name}", 16)
+          end
+
+          category = nil
+          stage_rel = nil
+
+          if parts[0] == 'modules' && parts.length >= 2 && MODULE_TYPES.include?(parts[1])
+            type = parts[1]
+            next unless module_types.include?(type)
+            next if parts.length == 2 # directory entry for modules/<type>
+
+            category = type
+            stage_rel = File.join('modules', type, *parts[2..])
+          elsif parts[0] == 'modules'
+            # modules/README.md or an unselected module type
+            next
+          elsif EXTRA_TYPES.include?(parts[0])
+            type = parts[0]
+            next unless extras.include?(type)
+            next if parts.length == 1 # directory entry for <type>
+
+            category = type
+            stage_rel = File.join(type, *parts[1..])
+          else
+            # Everything else in the repository (lib, data? no, plugins, docs, etc.)
+            next
+          end
+
+          dest = safe_join(staging, stage_rel)
+
+          if entry.directory?
+            FileUtils.mkdir_p(dest)
+          elsif entry.file?
+            FileUtils.mkdir_p(File.dirname(dest))
+            bytes = 0
+            File.open(dest, 'wb') do |out|
+              while (chunk = entry.read(65_536))
+                out.write(chunk)
+                bytes += chunk.bytesize
+              end
+            end
+
+            mode = entry.header.mode & 0o777
+            mode = 0o644 if mode.zero?
+            mode |= 0o600
+            File.chmod(mode, dest)
+
+            type_stats = stats[:by_type][category]
+            type_stats[:files] += 1
+            type_stats[:bytes] += bytes
+            type_stats[:rb] += 1 if MODULE_TYPES.include?(category) && stage_rel.end_with?('.rb')
+
+            stats[:total_files] += 1
+            stats[:total_bytes] += bytes
+          elsif entry.symlink?
+            target = entry.header.linkname
+            if target.start_with?('/') || target.split('/').include?('..')
+              log "[!] Skipping unsafe symlink in archive: #{name} -> #{target}"
+              next
+            end
+
+            FileUtils.mkdir_p(File.dirname(dest))
+            File.symlink(target, dest)
+            stats[:symlinks] += 1
+          else
+            log_verbose "[!] Skipping unsupported archive entry: #{name}"
+          end
+        end
+      end
+    end
+
+    if stats[:total_files].zero? && stats[:symlinks].zero?
+      raise Error.new(
+        'Archive did not contain any selected Metasploit Framework content. ' \
+        "Check --types (selected: #{@selected_types.join(', ')}) and the archive/ref.",
+        16
+      )
+    end
+
+    stats
+  rescue Zlib::Error => e
+    raise Error.new("Could not decompress update archive: #{e.message}", 15)
+  end
+
+  def apply_staging(staging, _stats)
+    previous_meta = read_metadata
+    previous_files = previous_meta.is_a?(Hash) && previous_meta['files'].is_a?(Array) ? previous_meta['files'] : []
+
+    targets = []
+    selected_module_types.each do |type|
+      targets << {
+        type: type,
+        kind: :module,
+        stage_root: File.join(staging, 'modules', type),
+        dest_root: File.join(@modules_dir, type),
+        manifest_prefix: "modules/#{type}"
+      }
+    end
+    selected_extras.each do |type|
+      targets << {
+        type: type,
+        kind: :extra,
+        stage_root: File.join(staging, type),
+        dest_root: File.join(@framework_root, type),
+        manifest_prefix: type
+      }
+    end
+
+    result = { new: 0, updated: 0, unchanged: 0, removed: 0, bytes_written: 0 }
+    new_scope_files = []
+    scope_prefixes = targets.map { |target| "#{target[:manifest_prefix]}/" }
+
+    targets.each do |target|
+      each_staged_entry(target[:stage_root]) do |src, rel|
+        key = "#{target[:manifest_prefix]}/#{rel}"
+        new_scope_files << key
+        dest = safe_join(target[:dest_root], rel)
+
+        if File.directory?(dest) && !File.symlink?(dest)
+          raise Error.new("Refusing to overwrite directory with file: #{dest}", 17)
+        end
+
+        action = classify_entry(src, dest)
+        case action
+        when :new, :updated
+          result[action] += 1
+          result[:bytes_written] += File.size(src) if File.file?(src) && !File.symlink?(src)
+          install_entry(src, dest) unless @dry_run
+          if @dry_run
+            log_verbose "    Would #{action == :new ? 'add' : 'update'} #{key}"
+          else
+            log_verbose "[+] #{action == :new ? 'Add' : 'Update'} #{key}"
+          end
+        when :unchanged
+          result[:unchanged] += 1
+        end
+      end
+    end
+
+    if @clean
+      scope_files = previous_files.select do |key|
+        key.is_a?(String) && scope_prefixes.any? { |prefix| key.start_with?(prefix) }
+      end
+      stale = (scope_files - new_scope_files).uniq
+
+      stale.each do |key|
+        next unless safe_manifest_key?(key)
+
+        path = path_for_manifest_key(key)
+        next unless File.symlink?(path) || File.file?(path)
+
+        if @dry_run
+          result[:removed] += 1
+          log_verbose "[-] Would remove #{key}"
+        else
+          File.unlink(path)
+          prune_empty_dirs(File.dirname(path), stop_dir_for_manifest_key(key))
+          result[:removed] += 1
+          log_verbose "[-] Remove #{key}"
+        end
+      end
+    end
+
+    # Keep previously-installed files in the manifest unless --clean was used,
+    # so a later --clean can still clean up stale files.
+    previous_scope = previous_files.select do |key|
+      key.is_a?(String) && scope_prefixes.any? { |prefix| key.start_with?(prefix) }
+    end
+    scope_manifest = @clean ? new_scope_files : (previous_scope + new_scope_files).uniq
+    untouched = previous_files.reject do |key|
+      key.is_a?(String) && scope_prefixes.any? { |prefix| key.start_with?(prefix) }
+    end
+
+    result[:manifest_files] = (untouched + scope_manifest).select { |key| key.is_a?(String) }.uniq.sort
+    result
+  end
+
+  def each_staged_entry(root, &block)
+    return unless File.directory?(root)
+
+    walk = lambda do |dir, prefix|
+      Dir.children(dir).sort.each do |name|
+        abs = File.join(dir, name)
+        rel = prefix.empty? ? name : "#{prefix}/#{name}"
+        stat = File.lstat(abs)
+
+        if stat.symlink?
+          block.call(abs, rel)
+        elsif stat.directory?
+          walk.call(abs, rel)
+        elsif stat.file?
+          block.call(abs, rel)
+        end
+      end
+    end
+
+    walk.call(root, '')
+  end
+
+  def classify_entry(src, dest)
+    unless File.exist?(dest) || File.symlink?(dest)
+      return :new
+    end
+
+    if File.symlink?(src)
+      return :unchanged if File.symlink?(dest) && File.readlink(dest) == File.readlink(src)
+
+      return :updated
+    end
+
+    return :updated if File.symlink?(dest) || !File.file?(dest)
+    return :unchanged if File.size(src) == File.size(dest) && FileUtils.compare_file(src, dest)
+
+    :updated
+  end
+
+  def install_entry(src, dest)
+    if File.directory?(dest) && !File.symlink?(dest)
+      raise Error.new("Refusing to overwrite directory with file: #{dest}", 17)
+    end
+
+    FileUtils.mkdir_p(File.dirname(dest))
+    tmp = temp_path(dest)
+
+    begin
+      if File.symlink?(src)
+        File.symlink(File.readlink(src), tmp)
+      else
+        File.open(src, 'rb') do |input|
+          File.open(tmp, 'wb') do |output|
+            IO.copy_stream(input, output)
+          end
+        end
+        File.chmod(File.stat(src).mode & 0o777, tmp)
+      end
+      File.rename(tmp, dest)
+    ensure
+      File.unlink(tmp) if File.exist?(tmp) || File.symlink?(tmp)
+    end
+  end
+
+  def temp_path(path)
+    dir = File.dirname(path)
+    base = File.basename(path)
+    File.join(dir, ".#{base}.#{@script_name}.#{Process.pid}.#{rand(1_000_000)}.tmp")
+  end
+
+  def read_metadata
+    path = metadata_path
+    return nil unless File.file?(path)
+
+    JSON.parse(File.read(path))
+  rescue JSON::ParserError, SystemCallError => e
+    log "[!] Warning: could not read existing metadata #{path}: #{e.message}"
+    nil
+  end
+
+  def metadata_path
+    File.join(@modules_dir, '.msfpro-update.json')
+  end
+
+  def write_metadata(stats, result)
+    data = {
+      'tool' => @script_name,
+      'tool_version' => VERSION,
+      'repo' => @repo_slug,
+      'ref' => @ref,
+      'commit' => @resolved_commit,
+      'source' => @source_label,
+      'updated_at' => Time.now.utc.iso8601,
+      'pro_dir' => @pro_dir,
+      'framework_root' => @framework_root,
+      'framework_version' => @framework_version,
+      'modules_dir' => @modules_dir,
+      'categories' => @selected_types,
+      'counts' => {
+        'new' => result[:new],
+        'updated' => result[:updated],
+        'unchanged' => result[:unchanged],
+        'removed' => result[:removed]
+      },
+      'content' => @selected_types.each_with_object({}) do |type, hash|
+        type_stats = stats[:by_type][type]
+        hash[type] = {
+          'files' => type_stats[:files],
+          'bytes' => type_stats[:bytes],
+          'modules' => type_stats[:rb]
+        }
+      end,
+      'files' => result[:manifest_files]
+    }
+
+    path = metadata_path
+    FileUtils.mkdir_p(File.dirname(path))
+    tmp = temp_path(path)
+    begin
+      File.open(tmp, 'w') { |file| file.write(JSON.pretty_generate(data)) }
+      File.chmod(0o644, tmp)
+      File.rename(tmp, path)
+    ensure
+      File.unlink(tmp) if File.exist?(tmp) || File.symlink?(tmp)
+    end
+  rescue SystemCallError => e
+    log "[!] Warning: modules were updated, but metadata could not be written to #{metadata_path}: #{e.message}"
+  end
+
+  def already_up_to_date?(meta)
+    return false unless meta.is_a?(Hash)
+    return false unless @resolved_commit && meta['commit'] == @resolved_commit && meta['ref'] == @ref
+
+    installed_categories = Array(meta['categories'])
+    (@selected_types - installed_categories).empty?
+  end
+
+  def run_check
+    resolve_source!
+
+    meta = read_metadata
+    log "[*] Modules directory: #{@modules_dir}"
+
+    if meta.nil? || !meta.is_a?(Hash)
+      log '[-] No previous msfpro-update metadata found in this modules directory.'
+      log '[*] Run msfpro-update to install Framework modules.'
+      return 1
+    end
+
+    installed_ref = meta['ref']
+    installed_commit = meta['commit']
+    installed_label = installed_commit ? "#{installed_ref} (#{short_sha(installed_commit)})" : installed_ref.to_s
+    log "[*] Installed: #{installed_label} (updated #{meta['updated_at']})"
+
+    if @offline_path
+      log "[*] Offline file: #{@offline_path}"
+      log '[-] Cannot compare the installed version against a remote ref while offline.'
+      return 1
+    end
+
+    remote_commit = @resolved_commit
+    remote_label = remote_commit ? "#{@ref} (#{short_sha(remote_commit)})" : @ref.to_s
+    log "[*] Remote:    #{remote_label}"
+
+    if installed_commit && remote_commit
+      if installed_commit == remote_commit
+        log '[+] Up to date.'
+        return 0
+      end
+      log '[!] Update available.'
+      log "[*] Run: sudo #{@script_name} --ref #{@ref}" unless @quiet
+      return 1
+    end
+
+    if installed_ref == @ref
+      log "[*] Installed ref matches target ref '#{@ref}', but commit IDs are unavailable."
+      return 0
+    end
+
+    log "[!] Installed ref '#{installed_ref}' differs from target ref '#{@ref}'."
+    log "[*] Run: sudo #{@script_name} --ref #{@ref}" unless @quiet
+    1
+  end
+
+  def short_sha(sha)
+    return 'unknown' if sha.nil? || sha.to_s.empty?
+
+    sha.to_s[0, 12]
+  end
+
+  def print_summary(stats, result)
+    return if @quiet
+
+    total_processed = result[:new] + result[:updated] + result[:unchanged]
+    changes = result[:new] + result[:updated] + result[:removed]
+
+    stderr.puts ''
+    if @dry_run
+      stderr.puts '[+] Dry run complete - no files were changed.'
+    elsif changes.zero?
+      stderr.puts '[+] Everything is already up to date.'
+    else
+      stderr.puts '[+] Update complete!'
+    end
+
+    framework_label = if @framework_version
+                        "Metasploit Framework #{@framework_version}"
+                      else
+                        'Metasploit Framework'
+                      end
+    stderr.puts "    #{framework_label} at #{@framework_root}"
+    stderr.puts "    Modules dir: #{@modules_dir}"
+    stderr.puts "    Source:      #{@source_label}"
+    ref_label = @resolved_commit ? "#{@ref} (#{short_sha(@resolved_commit)})" : @ref
+    stderr.puts "    Ref:         #{ref_label}"
+    stderr.puts "    Content:     #{@selected_types.join(', ')}"
+
+    counts = [
+      "#{result[:new]} new",
+      "#{result[:updated]} updated",
+      "#{result[:unchanged]} unchanged"
+    ]
+    counts << "#{result[:removed]} removed" if @clean || result[:removed].positive?
+    stderr.puts "    Files:       #{total_processed} processed (#{counts.join(', ')})"
+
+    content_parts = @selected_types.map do |type|
+      type_stats = stats[:by_type][type]
+      if MODULE_TYPES.include?(type)
+        "#{type}=#{type_stats[:rb]} modules"
+      else
+        "#{type}=#{type_stats[:files]} files"
+      end
+    end
+    stderr.puts "    Counts:      #{content_parts.join(', ')}"
+
+    return if @dry_run
+
+    if @pro_dir && File.exist?(File.join(@pro_dir, 'ctlscript.sh'))
+      stderr.puts ''
+      stderr.puts '[*] Restart Metasploit Pro to load the updated modules:'
+      stderr.puts "    sudo #{File.join(@pro_dir, 'ctlscript.sh')} restart"
+    elsif changes.positive?
+      stderr.puts ''
+      stderr.puts '[*] Restart Metasploit Pro to load the updated modules.'
+    end
+  end
+
+  def safe_join(base, rel)
+    base_abs = File.expand_path(base)
+    path = File.expand_path(File.join(base_abs, rel))
+
+    inside = if base_abs == File::SEPARATOR
+               path.start_with?(File::SEPARATOR)
+             else
+               path == base_abs || path.start_with?("#{base_abs}#{File::SEPARATOR}")
+             end
+
+    raise Error.new("Unsafe path: #{rel}", 16) unless inside
+
+    path
+  end
+
+  def safe_manifest_key?(key)
+    return false if key.nil? || key.empty? || key.start_with?('/') || key.include?("\0")
+
+    parts = key.split('/')
+    return false if parts.any? { |part| part.empty? || part == '.' || part == '..' }
+
+    true
+  end
+
+  def path_for_manifest_key(key)
+    if key.start_with?('modules/')
+      safe_join(@modules_dir, key.sub(%r{\Amodules/}, ''))
+    else
+      safe_join(@framework_root, key)
+    end
+  end
+
+  def stop_dir_for_manifest_key(key)
+    parts = key.split('/')
+    if parts[0] == 'modules'
+      File.join(@modules_dir, parts[1])
+    else
+      File.join(@framework_root, parts[0])
+    end
+  end
+
+  def prune_empty_dirs(dir, stop_dir)
+    current = File.expand_path(dir)
+    stop = File.expand_path(stop_dir)
+
+    while current.start_with?("#{stop}#{File::SEPARATOR}")
+      break unless File.directory?(current) && !File.symlink?(current)
+      break unless Dir.children(current).empty?
+
+      Dir.rmdir(current)
+      current = File.dirname(current)
+    end
+  rescue SystemCallError
+    # Best effort only; stale empty directories are harmless.
+  end
+end
+
+if __FILE__ == $PROGRAM_NAME
+  cli = MsfproUpdate.new(File.dirname(msfbase))
+  begin
+    cli.parse_args(ARGV.dup)
+    exit_code = cli.run!
+    cli.maybe_wait_and_exit(exit_code)
+  rescue MsfproUpdate::Error => e
+    cli.stderr.puts "[-] ERROR: #{e.message}"
+    cli.maybe_wait_and_exit(e.exit_code)
+  rescue Interrupt
+    cli.stderr.puts ''
+    cli.stderr.puts '[-] Interrupted.'
+    cli.maybe_wait_and_exit(130)
+  end
+end
