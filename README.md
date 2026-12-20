@@ -75,6 +75,7 @@ msfpro-update/
 ├── test/
 │   └── msfpro_update_test.rb  # Minitest suite using synthetic offline archives
 ├── Makefile                   # check, test, install and uninstall targets
+├── LICENSE                    # MIT license
 ├── README.md
 └── .gitignore
 ```
@@ -194,3 +195,24 @@ Framework 6.5.x) or update Metasploit Pro itself through Rapid7.
 | `16` | Archive layout/extraction error |
 | `17` | Refusing to overwrite a directory with a file |
 | `32` | Command-line option parsing error |
+
+## Disclaimer
+
+- This project is **not affiliated with, sponsored by, or endorsed by Rapid7**.
+- Metasploit and Metasploit Pro are trademarks of Rapid7, Inc.
+- You must have your own licensed Metasploit Pro installation and use this tool
+  only in environments you are authorized to test or administer.
+- Updating the Metasploit Framework gem bundled with Metasploit Pro is an
+  unsupported modification of the Pro installation. It may affect Rapid7
+  support eligibility, warranty, or compatibility with future Pro updates.
+- This tool downloads the public Metasploit Framework repository from GitHub at
+  runtime. It does not include or redistribute Metasploit Framework or
+  Metasploit Pro source code, and it does not bypass Pro licensing or Rapid7's
+  update service.
+- Metasploit Framework itself is distributed under BSD-3-Clause, with some
+  third-party components under other licenses (see the Framework's `LICENSE`
+  file for details).
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
