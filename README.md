@@ -66,12 +66,66 @@ metamodules) are never touched.
   `--dest` pointing at a directory you own).
 - Network access to `github.com` unless using `--offline-file`.
 
+## Project layout
+
+```text
+msfpro-update/
+├── bin/
+│   └── msfpro-update          # Self-contained executable (Ruby standard library only)
+├── test/
+│   └── msfpro_update_test.rb  # Minitest suite using synthetic offline archives
+├── Makefile                   # check, test, install and uninstall targets
+├── README.md
+└── .gitignore
+```
+
+The tool is intentionally a single deployable script under `bin/` so the same
+file can be copied directly into Metasploit Pro's engine directory.
+
 ## Installation
 
+From a checkout of this repository:
+
 ```sh
-sudo install -m 0755 msfpro-update /opt/metasploit/apps/pro/engine/msfpro-update
+make test
+sudo make install
+```
+
+`make install` copies `bin/msfpro-update` to
+`/opt/metasploit/apps/pro/engine/msfpro-update` and symlinks it to
+`/usr/local/bin/msfpro-update`. Override `PRO_DIR`, `PREFIX` or `BINDIR` if
+needed, for example:
+
+```sh
+sudo make install PRO_DIR=/opt/metasploit BINDIR=/usr/local/bin
+```
+
+Manual installation equivalent:
+
+```sh
+sudo install -m 0755 bin/msfpro-update /opt/metasploit/apps/pro/engine/msfpro-update
 sudo ln -sf /opt/metasploit/apps/pro/engine/msfpro-update /usr/local/bin/msfpro-update
 ```
+
+To remove the installed command:
+
+```sh
+sudo make uninstall
+```
+
+## Development
+
+Run syntax checking and the test suite (no network access or root required):
+
+```sh
+make check
+make test
+```
+
+Tests build temporary Metasploit Pro-like directory trees and synthetic
+Framework `.tar.gz` archives, covering offline installs, type selection and
+aliases, dry runs, clean mode, destination overrides, unsafe archive paths and
+documented exit codes.
 
 When invoked from `/usr/local/bin/msfpro-update` (symlink) or from inside
 `/opt/metasploit`, the script resolves its real path and auto-detects
