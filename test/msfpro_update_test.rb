@@ -10,7 +10,7 @@ require 'tmpdir'
 require 'zlib'
 
 class MsfproUpdateTest < Minitest::Test
-  SCRIPT = File.expand_path('../bin/msfpro-update', __dir__)
+  SCRIPT = File.expand_path('../msfpro-update', __dir__)
 
   def setup
     @tmp = Dir.mktmpdir('msfpro-update-test-')
