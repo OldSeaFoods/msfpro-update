@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 PRO_DIR ?= /opt/metasploit
 ENGINE_DIR ?= $(PRO_DIR)/apps/pro/engine
 BINDIR ?= $(PREFIX)/bin
-SCRIPT := sources/msfpro-update
+SCRIPT := bin/msfpro-update
 
 .PHONY: all check test install uninstall
 
@@ -13,7 +13,7 @@ check:
 	$(RUBY) -c $(SCRIPT)
 
 test:
-	$(RUBY) test/msfpro_update_test.rb
+	$(RUBY) sources/msfpro_update_test.rb
 
 install: check
 	install -d "$(ENGINE_DIR)" "$(BINDIR)"
