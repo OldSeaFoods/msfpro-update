@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 PRO_DIR ?= /opt/metasploit
 ENGINE_DIR ?= $(PRO_DIR)/apps/pro/engine
 BINDIR ?= $(PREFIX)/bin
-SCRIPT := bin/msfpro-update
+SCRIPT := sources/msfpro-update
 
 .PHONY: all check test install uninstall
 
